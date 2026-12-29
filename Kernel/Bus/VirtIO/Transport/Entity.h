@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Optional.h>
 #include <AK/SetOnce.h>
 #include <AK/Types.h>
 #include <Kernel/Bus/VirtIO/Definitions.h>
@@ -19,6 +20,7 @@ public:
     virtual ~TransportEntity() = default;
 
     virtual ErrorOr<void> locate_configurations_and_resources(Badge<VirtIO::Device>, VirtIO::Device&) = 0;
+    virtual ErrorOr<void> setup_interrupts(Badge<VirtIO::Device>, VirtIO::Device&, u16 queue_count) = 0;
     virtual void disable_interrupts(Badge<VirtIO::Device>) = 0;
     virtual void enable_interrupts(Badge<VirtIO::Device>) = 0;
 
@@ -37,6 +39,7 @@ public:
     void reset_device(Badge<VirtIO::Device>);
 
     u8 read_status_bits();
+    Optional<u8> read_config_generation();
     u8 isr_status();
     u64 get_device_features();
 
@@ -79,6 +82,8 @@ public:
 
 protected:
     TransportEntity() = default;
+
+    virtual ErrorOr<void> configure_queue_interrupt(u16) { return {}; }
 
     auto mapping_for_resource_index(u8) -> IOWindow&;
 

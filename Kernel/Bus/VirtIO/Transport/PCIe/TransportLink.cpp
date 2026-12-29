@@ -64,11 +64,99 @@ StringView PCIeTransportLink::determine_device_class_name() const
     }
 }
 
-ErrorOr<void> PCIeTransportLink::create_interrupt_handler(VirtIO::Device& parent_device)
+ErrorOr<void> PCIeTransportLink::setup_msix_interrupts(VirtIO::Device& parent_device, u16 queue_count)
 {
+    VERIFY(m_common_cfg);
+    u16 table_size = device_identifier().get_msix_table_size();
+    if (table_size == 0)
+        return Error::from_errno(ENOTSUP);
+
+    size_t ideal_vectors = static_cast<size_t>(1) + queue_count;
+    u16 desired_vectors = table_size >= ideal_vectors ? static_cast<u16>(ideal_vectors) : min<u16>(table_size, 2);
+
+    auto reserve_result = reserve_irqs(desired_vectors, PCI::AllowedInterruptTypes::MSIX);
+    if (reserve_result.is_error() && desired_vectors > 2) {
+        desired_vectors = 2;
+        reserve_result = reserve_irqs(desired_vectors, PCI::AllowedInterruptTypes::MSIX);
+    }
+    if (reserve_result.is_error() && desired_vectors > 1) {
+        desired_vectors = 1;
+        reserve_result = reserve_irqs(desired_vectors, PCI::AllowedInterruptTypes::MSIX);
+    }
+    TRY(reserve_result);
+
+    m_msix_vector_count = desired_vectors;
+    if (desired_vectors == 1) {
+        auto irq = TRY(allocate_irq(0));
+        TRY(m_irq_handlers.try_append(TRY(PCIeTransportInterruptHandler::create(*this, parent_device, irq, PCIeTransportInterruptHandler::InterruptType::MSIXShared))));
+    } else {
+        auto config_irq = TRY(allocate_irq(0));
+        TRY(m_irq_handlers.try_append(TRY(PCIeTransportInterruptHandler::create(*this, parent_device, config_irq, PCIeTransportInterruptHandler::InterruptType::MSIXConfig))));
+
+        if (desired_vectors >= ideal_vectors) {
+            for (u16 queue_index = 0; queue_index < queue_count; ++queue_index) {
+                auto queue_irq = TRY(allocate_irq(queue_index + 1));
+                TRY(m_irq_handlers.try_append(TRY(PCIeTransportInterruptHandler::create(*this, parent_device, queue_irq, PCIeTransportInterruptHandler::InterruptType::MSIXQueue, queue_index))));
+            }
+        } else {
+            auto queue_irq = TRY(allocate_irq(1));
+            TRY(m_irq_handlers.try_append(TRY(PCIeTransportInterruptHandler::create(*this, parent_device, queue_irq, PCIeTransportInterruptHandler::InterruptType::MSIXAllQueues))));
+        }
+    }
+
+    config_write16(*m_common_cfg, COMMON_CFG_MSIX_CONFIG, 0);
+    if (config_read16(*m_common_cfg, COMMON_CFG_MSIX_CONFIG) == VIRTIO_MSI_NO_VECTOR) {
+        dbgln("{}: Failed to configure MSI-X config vector", device_name());
+        return Error::from_errno(EIO);
+    }
+
+    return {};
+}
+
+ErrorOr<void> PCIeTransportLink::setup_interrupts(Badge<VirtIO::Device>, VirtIO::Device& parent_device, u16 queue_count)
+{
+    VERIFY(m_irq_handlers.is_empty());
+    m_configured_queue_count = queue_count;
+
+    if (m_common_cfg && is_msix_capable()) {
+        auto msix_result = setup_msix_interrupts(parent_device, queue_count);
+        if (!msix_result.is_error())
+            return {};
+        if (device_identifier().interrupt_pin().value() == 0)
+            return msix_result.release_error();
+        dbgln("{}: MSI-X setup failed ({}), falling back to pin interrupts", device_name(), msix_result.error());
+        m_irq_handlers.clear();
+        m_msix_vector_count = 0;
+        disable_extended_message_signalled_interrupts();
+    }
+
+    if (device_identifier().interrupt_pin().value() == 0)
+        return Error::from_errno(ENOTSUP);
+
     TRY(reserve_irqs(1, PCI::AllowedInterruptTypes::Pin));
-    auto irq = MUST(allocate_irq(0));
-    m_irq_handler = TRY(PCIeTransportInterruptHandler::create(*this, parent_device, irq));
+    auto irq = TRY(allocate_irq(0));
+    TRY(m_irq_handlers.try_append(TRY(PCIeTransportInterruptHandler::create(*this, parent_device, irq, PCIeTransportInterruptHandler::InterruptType::LegacyPin))));
+    return {};
+}
+
+ErrorOr<void> PCIeTransportLink::configure_queue_interrupt(u16 queue_index)
+{
+    if (get_interrupt_type() != PCI::InterruptType::MSIX)
+        return {};
+
+    VERIFY(m_common_cfg);
+    u16 vector = 0;
+    if (m_msix_vector_count >= static_cast<size_t>(1) + m_configured_queue_count)
+        vector = queue_index + 1;
+    else if (m_msix_vector_count >= 2)
+        vector = 1;
+
+    config_write16(*m_common_cfg, COMMON_CFG_QUEUE_MSIX_VECTOR, vector);
+    if (config_read16(*m_common_cfg, COMMON_CFG_QUEUE_MSIX_VECTOR) == VIRTIO_MSI_NO_VECTOR) {
+        dbgln("{}: Failed to configure MSI-X vector {} for queue {}", device_name(), vector, queue_index);
+        return Error::from_errno(EIO);
+    }
+
     return {};
 }
 
@@ -78,12 +166,8 @@ PCIeTransportLink::PCIeTransportLink(PCI::DeviceIdentifier const& pci_identifier
     dbgln("{}: Found @ {}", determine_device_class_name(), device_identifier().address());
 }
 
-ErrorOr<void> PCIeTransportLink::locate_configurations_and_resources(Badge<VirtIO::Device>, VirtIO::Device& parent_device)
+ErrorOr<void> PCIeTransportLink::locate_configurations_and_resources(Badge<VirtIO::Device>, VirtIO::Device&)
 {
-    TRY(create_interrupt_handler(parent_device));
-    PCI::enable_memory_space(device_identifier());
-    PCI::enable_bus_mastering(device_identifier());
-
     for (auto const& capability : device_identifier().capabilities()) {
         if (capability.id().value() == PCI::Capabilities::ID::VendorSpecific) {
             // We have a virtio_pci_cap
@@ -153,19 +237,26 @@ ErrorOr<void> PCIeTransportLink::locate_configurations_and_resources(Badge<VirtI
         auto mapping_io_window = TRY(IOWindow::create_for_pci_device_bar(device_identifier(), PCI::HeaderType0BaseRegister::BAR0));
         m_register_bases[0] = move(mapping_io_window);
     }
+
+    PCI::enable_memory_space(device_identifier());
+    PCI::enable_bus_mastering(device_identifier());
     return {};
 }
 
 void PCIeTransportLink::disable_interrupts(Badge<VirtIO::Device>)
 {
-    disable_pin_based_interrupts();
-    m_irq_handler->disable_irq();
+    if (get_interrupt_type() == PCI::InterruptType::PIN)
+        disable_pin_based_interrupts();
+    for (auto& handler : m_irq_handlers)
+        handler->disable_irq();
 }
 
 void PCIeTransportLink::enable_interrupts(Badge<VirtIO::Device>)
 {
-    m_irq_handler->enable_irq();
-    enable_pin_based_interrupts();
+    for (auto& handler : m_irq_handlers)
+        handler->enable_irq();
+    if (get_interrupt_type() == PCI::InterruptType::PIN)
+        enable_pin_based_interrupts();
 }
 
 }
