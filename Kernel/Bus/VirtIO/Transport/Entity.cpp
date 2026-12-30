@@ -96,6 +96,7 @@ ErrorOr<NonnullOwnPtr<Queue>> TransportEntity::setup_queue(Badge<VirtIO::Device>
     config_write64(*m_common_cfg, COMMON_CFG_QUEUE_DESC, queue->descriptor_area().get());
     config_write64(*m_common_cfg, COMMON_CFG_QUEUE_DRIVER, queue->driver_area().get());
     config_write64(*m_common_cfg, COMMON_CFG_QUEUE_DEVICE, queue->device_area().get());
+    TRY(configure_queue_interrupt(queue_index));
     return queue;
 }
 
@@ -163,6 +164,13 @@ u8 TransportEntity::read_status_bits()
     if (!m_common_cfg)
         return base_io_window().read8(REG_DEVICE_STATUS);
     return config_read8(*m_common_cfg, COMMON_CFG_DEVICE_STATUS);
+}
+
+Optional<u8> TransportEntity::read_config_generation()
+{
+    if (!m_common_cfg)
+        return {};
+    return config_read8(*m_common_cfg, COMMON_CFG_CONFIG_GENERATION);
 }
 
 }

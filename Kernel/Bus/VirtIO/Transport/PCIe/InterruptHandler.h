@@ -17,15 +17,26 @@ class PCIeTransportInterruptHandler final
     : public TransportInterruptHandler
     , public PCI::IRQHandler {
 public:
-    static ErrorOr<NonnullOwnPtr<PCIeTransportInterruptHandler>> create(PCIeTransportLink&, VirtIO::Device&, InterruptNumber irq);
+    enum class InterruptType {
+        LegacyPin,
+        MSIXConfig,
+        MSIXQueue,
+        MSIXAllQueues,
+        MSIXShared,
+    };
+
+    static ErrorOr<NonnullOwnPtr<PCIeTransportInterruptHandler>> create(PCIeTransportLink&, VirtIO::Device&, InterruptNumber irq, InterruptType = InterruptType::LegacyPin, Optional<u16> queue_index = {});
     virtual ~PCIeTransportInterruptHandler() override = default;
 
     virtual StringView purpose() const override { return "VirtIO PCI IRQ Handler"sv; }
 
 private:
-    PCIeTransportInterruptHandler(PCIeTransportLink&, VirtIO::Device&, InterruptNumber irq);
+    PCIeTransportInterruptHandler(PCIeTransportLink&, VirtIO::Device&, InterruptNumber irq, InterruptType, Optional<u16> queue_index);
 
     //^ IRQHandler
     virtual bool handle_irq() override;
+
+    InterruptType m_interrupt_type { InterruptType::LegacyPin };
+    Optional<u16> m_queue_index;
 };
 }

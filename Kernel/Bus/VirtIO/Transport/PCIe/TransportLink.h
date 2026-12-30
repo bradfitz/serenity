@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <AK/NonnullOwnPtr.h>
 #include <AK/Types.h>
+#include <AK/Vector.h>
 #include <Kernel/Bus/PCI/Device.h>
 #include <Kernel/Bus/VirtIO/Transport/Entity.h>
 #include <Kernel/Interrupts/PCIIRQHandler.h>
@@ -27,14 +29,16 @@ private:
 
     // ^TransportEntity
     virtual ErrorOr<void> locate_configurations_and_resources(Badge<VirtIO::Device>, VirtIO::Device&) override;
+    virtual ErrorOr<void> setup_interrupts(Badge<VirtIO::Device>, VirtIO::Device&, u16 queue_count) override;
     virtual void disable_interrupts(Badge<VirtIO::Device>) override;
     virtual void enable_interrupts(Badge<VirtIO::Device>) override;
+    virtual ErrorOr<void> configure_queue_interrupt(u16 queue_index) override;
 
-    ErrorOr<void> create_interrupt_handler(VirtIO::Device&);
+    ErrorOr<void> setup_msix_interrupts(VirtIO::Device&, u16 queue_count);
 
-    // FIXME: There could be multiple IRQ (MSI-X) handlers for a VirtIO device.
-    // Find a way to use all of them.
-    OwnPtr<PCI::IRQHandler> m_irq_handler;
+    Vector<NonnullOwnPtr<PCI::IRQHandler>> m_irq_handlers;
+    u16 m_msix_vector_count { 0 };
+    u16 m_configured_queue_count { 0 };
 };
 
 };
